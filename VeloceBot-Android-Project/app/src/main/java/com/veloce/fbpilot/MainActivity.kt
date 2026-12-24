@@ -39,7 +39,7 @@ import javax.crypto.spec.SecretKeySpec
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private lateinit var browserContainer: FrameLayout
+    private lateinit var browserContainer: ViewGroup
     private lateinit var sheetContainer: LinearLayout
     private lateinit var logContainer: LinearLayout
     private lateinit var recyclerSheet: RecyclerView
@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDesktop: Button
     private lateinit var btnStartAuto: Button
     private lateinit var btnSheetStartAuto: Button
+    private lateinit var btn2faCode: Button
 
     private var desktopMode = false
     private val prefsName = "velocebot_prefs"
@@ -59,9 +60,11 @@ class MainActivity : AppCompatActivity() {
     private var autoRunning = false
     private var isTypingBusy = false
     private var active2FaSecret = ""
+    private var twoFaSubmittedAtMs = 0L
     private var twoFaDoneForSession = false
     private var activeMirrorUrl = "https://m.facebook.com/reg/"
     private var lastSheetPollMs = 0L
+    private var last2FaNavMs = 0L
 
     private val mobileUa = "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     private val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -71,6 +74,7 @@ class MainActivity : AppCompatActivity() {
 
     private var activeFirstName = firstNames.first()
     private var activeSurname = surnames.first()
+    private var activeAge = "26"
 
     // High-speed 350ms engine loop
     private val autoLoopRunnable = object : Runnable {
@@ -100,14 +104,24 @@ class MainActivity : AppCompatActivity() {
         btnDesktop = findViewById(R.id.btnDesktop)
         btnStartAuto = findViewById(R.id.btnStartAuto)
         btnSheetStartAuto = findViewById(R.id.btnSheetStartAuto)
+        btn2faCode = findViewById(R.id.btn2faCode)
+
+        // Reserve bottom space so floating control bar never hides Facebook Next/Continue buttons
+        val lp = webView.layoutParams
+        if (lp is FrameLayout.LayoutParams) {
+            lp.bottomMargin = (58 * resources.displayMetrics.density).toInt()
+            webView.layoutParams = lp
+        }
 
         recyclerSheet.layoutManager = LinearLayoutManager(this)
         recyclerLog.layoutManager = LinearLayoutManager(this)
 
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         edtSheetUrl.setText(prefs.getString("sheet_url", "") ?: "")
+        active2FaSecret = prefs.getString("active_2fa_secret", "") ?: ""
         val tg = prefs.getString("telegram_id", "@JulianStone07") ?: "@JulianStone07"
         txtTelegramOwner.text = "Telegram: $tg"
+        update2FaButtonDisplay()
 
         setupWebView()
         setupControls()
@@ -139,6 +153,93 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = WebViewClient()
     }
 
+    private fun update2FaButtonDisplay() {
+        if (active2FaSecret.isNotEmpty()) {
+            val code = computeTotp(active2FaSecret)
+            if (code.length == 6) {
+                btn2faCode.text = "2FA: $code"
+                return
+            }
+        }
+        btn2faCode.text = "2FA Code"
+    }
+
+    private fun extractBase32FromText(raw: String): String {
+        val match = Regex("\\b([A-Z2-7]{4}(?:\\s+[A-Z2-7]{4}){3,7}|[A-Z2-7]{16,32})\\b")
+            .find(raw.uppercase())
+        return match?.value?.replace(Regex("\\s+"), "") ?: ""
+    }
+
+    private fun readClipboardText(): String {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString() ?: ""
+            } else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun saveActive2FaSecret(secret: String) {
+        val clean = secret.uppercase().replace(Regex("[^A-Z2-7]"), "")
+        if (clean.length < 16) return
+        active2FaSecret = clean
+        getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .edit().putString("active_2fa_secret", clean).apply()
+        update2FaButtonDisplay()
+    }
+
+    private fun fillCodeIntoPage(code: String) {
+        val esc = code.replace("'", "")
+        val js = """
+            (function() {
+              var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
+                return el.offsetParent !== null && el.type !== 'hidden';
+              });
+              var box = inputs.find(function(el) {
+                var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                return m.indexOf('code') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
+              });
+              if (!box) return 'NO_BOX';
+              box.focus();
+              var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+              setter.call(box, '$esc');
+              box.dispatchEvent(new Event('input', { bubbles: true }));
+              box.dispatchEvent(new Event('change', { bubbles: true }));
+              return 'FILLED';
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun showManual2FaGeneratorDialog() {
+        val input = EditText(this).apply {
+            hint = "Paste 2FA Secret Key (e.g. T7D3 GPDJ QIFJ UC6S)"
+            setText(active2FaSecret)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("2FA Key -> Code Generator")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Generate & Fill") { _, _ ->
+                val raw = input.text.toString().trim()
+                val clean = raw.uppercase().replace(Regex("[^A-Z2-7]"), "")
+                if (clean.length < 16) {
+                    Toast.makeText(this, "Invalid 2FA Base32 key!", Toast.LENGTH_SHORT).show()
+                } else {
+                    saveActive2FaSecret(clean)
+                    val code = computeTotp(clean)
+                    copyText("2FA Code", code)
+                    fillCodeIntoPage(code)
+                    txtAutoStatus.text = "2FA Code $code generated & filled"
+                    Toast.makeText(this, "2FA Code: $code copied!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
+    }
+
     private fun setupControls() {
         txtTelegramOwner.setOnClickListener { showTelegramDialog() }
 
@@ -154,6 +255,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btn2faAuto).setOnClickListener {
+            last2FaNavMs = System.currentTimeMillis()
             webView.loadUrl("https://accountscenter.facebook.com/password_and_security/two_factor")
             Toast.makeText(this, "2FA Auto Started", Toast.LENGTH_SHORT).show()
         }
@@ -180,13 +282,29 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        findViewById<Button>(R.id.btn2faCode).setOnClickListener {
-            if (active2FaSecret.isEmpty()) {
-                Toast.makeText(this, "No active 2FA secret key yet!", Toast.LENGTH_SHORT).show()
-            } else {
-                val code = computeTotp(active2FaSecret)
-                copyText("2FA Code", code)
-                Toast.makeText(this, "2FA Code: $code copied!", Toast.LENGTH_SHORT).show()
+        btn2faCode.setOnClickListener {
+            // 1) Try scanning current page text first (if QR/Copy key screen is open)
+            webView.evaluateJavascript("(document.body && document.body.innerText) || ''") { pageText ->
+                val pageKey = extractBase32FromText(pageText ?: "")
+                if (pageKey.length >= 16) {
+                    saveActive2FaSecret(pageKey)
+                } else {
+                    // 2) Try Android clipboard (e.g. if user tapped Facebook's "Copy key")
+                    val clipKey = extractBase32FromText(readClipboardText())
+                    if (clipKey.length >= 16) {
+                        saveActive2FaSecret(clipKey)
+                    }
+                }
+                if (active2FaSecret.isNotEmpty()) {
+                    val code = computeTotp(active2FaSecret)
+                    copyText("2FA Code", code)
+                    fillCodeIntoPage(code)
+                    update2FaButtonDisplay()
+                    txtAutoStatus.text = "2FA Code $code generated from key"
+                    Toast.makeText(this, "2FA Code: $code copied!", Toast.LENGTH_SHORT).show()
+                } else {
+                    showManual2FaGeneratorDialog()
+                }
             }
         }
 
@@ -203,7 +321,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnAutoFill).setOnClickListener {
             val row = getNextPendingSheetRow()
-            injectFastStep(row?.optString("number") ?: "", row?.optString("otp") ?: "")
+            injectFastStep(row?.optString("number") ?: "", row?.optString("otp") ?: "", manualTrigger = true)
         }
 
         val saveAction = View.OnClickListener {
@@ -263,9 +381,10 @@ class MainActivity : AppCompatActivity() {
         autoRunning = true
         isTypingBusy = false
         twoFaDoneForSession = false
-        active2FaSecret = ""
+        twoFaSubmittedAtMs = 0L
         activeFirstName = firstNames.random()
         activeSurname = surnames.random()
+        activeAge = (23..33).random().toString()
         btnStartAuto.text = "Stop Auto"
         btnSheetStartAuto.text = "Stop Auto"
         txtAutoStatus.text = "Turbo Run -> Col A: ${next.optString("number")}"
@@ -283,6 +402,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stepAutoCollect() {
+        update2FaButtonDisplay()
         if (isTypingBusy) return
 
         val row = getNextPendingSheetRow()
@@ -304,159 +424,360 @@ class MainActivity : AppCompatActivity() {
             markSheetRowStatus(colANumber, "done", uid, active2FaSecret)
             txtAutoStatus.text = "Saved UID $uid + 2FA Key -> Next row"
             twoFaDoneForSession = false
+            twoFaSubmittedAtMs = 0L
             active2FaSecret = ""
+            getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().remove("active_2fa_secret").apply()
+            update2FaButtonDisplay()
             resetBrowserForNextAccount()
             activeFirstName = firstNames.random()
             activeSurname = surnames.random()
+            activeAge = (23..33).random().toString()
             return
         }
 
-        // Refresh Google Sheet every 2.2s if Col B OTP is still empty
+        // Refresh Google Sheet every 2.0s if Col B OTP is still empty
         val sheetUrl = edtSheetUrl.text.toString().trim()
         val now = System.currentTimeMillis()
-        if (colBOtp.isEmpty() && sheetUrl.isNotEmpty() && now - lastSheetPollMs > 2200L) {
+        if (colBOtp.isEmpty() && sheetUrl.isNotEmpty() && now - lastSheetPollMs > 2000L) {
             lastSheetPollMs = now
             syncGoogleSheet(sheetUrl, silent = true)
         }
 
-        injectFastStep(colANumber, colBOtp, uid)
+        injectFastStep(colANumber, colBOtp, uid, manualTrigger = false)
     }
 
-    private fun injectFastStep(colANumber: String, colBOtp: String, uid: String? = extractUid()) {
+    private fun injectFastStep(
+        colANumber: String,
+        colBOtp: String,
+        uid: String? = extractUid(),
+        manualTrigger: Boolean = false
+    ) {
         val escFirst = activeFirstName.replace("'", "\\'")
         val escLast = activeSurname.replace("'", "\\'")
         val escPass = getSavedPassword().replace("'", "\\'")
+        val escAge = activeAge.replace("'", "\\'")
+        val escPhone = colANumber.replace("'", "\\'")
+        val escOtp = colBOtp.replace("'", "\\'")
         val totpCodeNow = if (active2FaSecret.isNotEmpty()) computeTotp(active2FaSecret) else ""
         val escTotp = totpCodeNow.replace("'", "\\'")
+        val cooldownMs = if (manualTrigger) 0 else 1200
 
         val js = """
             (function() {
+              function norm(s) {
+                return (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+              }
+              function isVisible(el) {
+                if (!el) return false;
+                var r = el.getBoundingClientRect();
+                return r.width > 6 && r.height > 6 && el.getAttribute('aria-hidden') !== 'true';
+              }
               function setVal(el, val) {
-                if (!el || !val) return;
-                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                if (!el || !val) return false;
+                if (el.value === val) return true;
+                el.focus();
+                var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
                 setter.call(el, val);
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true }));
+                return true;
               }
-              function clickPrimary(labels) {
-                var btns = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a'));
-                for (var i = 0; i < btns.length; i++) {
-                  var b = btns[i];
-                  if (b.offsetParent === null) continue;
-                  var t = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().toLowerCase();
+              function getClickables() {
+                return Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], a, [role="radio"], label, [tabindex="0"]'))
+                  .filter(function(el) {
+                    if (!isVisible(el)) return false;
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                    return true;
+                  });
+              }
+              function clickByLabels(labels, delayMs) {
+                var list = getClickables();
+                // 1) Exact match pass
+                for (var pass = 0; pass < 2; pass++) {
                   for (var j = 0; j < labels.length; j++) {
-                    if (t === labels[j] || t.indexOf(labels[j]) >= 0) {
-                      b.click();
-                      return t;
+                    var targetLbl = labels[j];
+                    for (var i = 0; i < list.length; i++) {
+                      var el = list[i];
+                      var t = norm(el.innerText || el.value || el.getAttribute('aria-label') || '');
+                      if (!t || t.length > 65) continue;
+                      var hit = (pass === 0) ? (t === targetLbl) : (t.indexOf(targetLbl) >= 0);
+                      if (hit) {
+                        var fire = function(node) {
+                          try { node.scrollIntoView({ block: 'center' }); } catch(e) {}
+                          node.focus && node.focus();
+                          node.click();
+                        };
+                        if (delayMs && delayMs > 0) {
+                          setTimeout(function() { fire(el); }, delayMs);
+                        } else {
+                          fire(el);
+                        }
+                        return t;
+                      }
                     }
                   }
                 }
                 return '';
               }
 
-              var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+              var bodyText = norm(document.body ? document.body.innerText : '');
+              var rawBodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+              if (!bodyText || bodyText.length < 3) return 'LOADING';
+
+              var sig = bodyText.slice(0, 140);
+              var now = Date.now();
+              if (!window.__vbThrottle) window.__vbThrottle = { sig: '', ts: 0 };
+
               var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
-                return el.offsetParent !== null && el.type !== 'hidden';
+                return el.type !== 'hidden' && isVisible(el);
               });
 
-              // 1) 2FA Password Re-entry screen
+              function canRunStep(stepId, waitMs) {
+                if ($cooldownMs === 0) return true;
+                var prev = window.__vbThrottle;
+                if (prev.sig === stepId && (now - prev.ts) < (waitMs || $cooldownMs)) {
+                  return false;
+                }
+                window.__vbThrottle = { sig: stepId, ts: now };
+                return true;
+              }
+
+              // 1) Modal: "You're setting your date of birth to..." -> click OK
+              if (bodyText.indexOf('setting your date of birth') >= 0) {
+                if (!canRunStep('dob_ok_' + sig, 900)) return 'WAIT_DOB_OK';
+                var okClicked = clickByLabels(['ok', 'confirm', 'yes'], 40);
+                return okClicked ? 'DOB_CONFIRM_OK' : 'IDLE_DOB_MODAL';
+              }
+
+              // 2) Modal: "Save your login info?" -> click Not now / Save
+              if (bodyText.indexOf('save your login info') >= 0) {
+                if (!canRunStep('save_login_' + sig, 1200)) return 'WAIT_LOGIN_INFO';
+                var lClicked = clickByLabels(['not now', 'save'], 60);
+                return lClicked ? ('LOGIN_INFO:' + lClicked) : 'IDLE_LOGIN_INFO';
+              }
+
+              // 3) 2FA Step 5: Confirmation ("Two-factor authentication is on")
+              if (bodyText.indexOf('two-factor authentication is on') >= 0 ||
+                  bodyText.indexOf('two-factor authentication has been turned on') >= 0 ||
+                  bodyText.indexOf('2fa is on') >= 0 ||
+                  (bodyText.indexOf('authentication') >= 0 && bodyText.indexOf('done') >= 0 && inputs.length === 0)) {
+                clickByLabels(['done', 'finish', 'ok'], 50);
+                return '2FA_COMPLETE';
+              }
+
+              // 4) 2FA Step 4: "Get your code from your authentication app" / Enter 6-digit code
+              // MUST run before Instructions-for-setup check because both contain "authentication app"!
+              if ((bodyText.indexOf('get your code') >= 0 ||
+                   bodyText.indexOf('6-digit code') >= 0 ||
+                   bodyText.indexOf('enter code') >= 0) &&
+                  bodyText.indexOf('instructions for setup') < 0 &&
+                  bodyText.indexOf('copy the key') < 0 &&
+                  inputs.length > 0) {
+                var codeBox = inputs.find(function(el) {
+                  var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                  return m.indexOf('code') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
+                });
+                if (codeBox) {
+                  if ('$escTotp'.length === 6) {
+                    if (!canRunStep('2fa_code_' + '$escTotp', 2200)) return 'WAIT_2FA_VERIFY';
+                    setVal(codeBox, '$escTotp');
+                    clickByLabels(['next', 'continue', 'confirm', 'submit'], 200);
+                    return '2FA_SUBMIT_CODE:$escTotp';
+                  }
+                  return 'NEED_2FA_KEY';
+                }
+              }
+
+              // 5) 2FA Step 3: "Instructions for setup" / Copy Key / QR Code screen
+              if (bodyText.indexOf('instructions for setup') >= 0 ||
+                  bodyText.indexOf('copy the key') >= 0 ||
+                  bodyText.indexOf('scan this barcode') >= 0) {
+                // Scroll all modal scrollables down so Copy key & Next become visible
+                var scrollers = document.querySelectorAll('div');
+                for (var s = 0; s < scrollers.length; s++) {
+                  if (scrollers[s].scrollHeight > scrollers[s].clientHeight + 20) {
+                    scrollers[s].scrollTop = scrollers[s].scrollHeight;
+                  }
+                }
+                var keyMatch = rawBodyText.toUpperCase().match(/\b([A-Z2-7]{4}(?:\s+[A-Z2-7]{4}){3,7}|[A-Z2-7]{16,32})\b/);
+                var extractedKey = keyMatch ? keyMatch[0].replace(/\s+/g, '') : '';
+                if (!canRunStep('2fa_setup_' + extractedKey, 1600)) {
+                  return extractedKey ? ('2FA_KEY:' + extractedKey) : 'WAIT_2FA_SETUP';
+                }
+                clickByLabels(['next', 'continue', 'enter code'], 220);
+                if (extractedKey) return '2FA_KEY:' + extractedKey;
+                return '2FA_SETUP_NEXT';
+              }
+
+              // 6) 2FA Step 2: "Help protect your account" / Choose authentication app
+              if (bodyText.indexOf('help protect your account') >= 0 ||
+                  bodyText.indexOf('choose how to confirm') >= 0 ||
+                  (bodyText.indexOf('authentication app') >= 0 && bodyText.indexOf('text message') >= 0)) {
+                if (!canRunStep('2fa_method_' + sig, 1300)) return 'WAIT_2FA_METHOD';
+                clickByLabels(['authentication app'], 0);
+                clickByLabels(['continue', 'next'], 180);
+                return '2FA_PICKED_APP';
+              }
+
+              // 7) 2FA Re-auth Password screen
               if (bodyText.indexOf('re-enter your password') >= 0 || bodyText.indexOf('for your security') >= 0) {
                 var pw = inputs.find(function(el) { return el.type === 'password'; });
                 if (pw) {
+                  if (!canRunStep('2fa_pw', 1500)) return 'WAIT_2FA_PW';
                   setVal(pw, '$escPass');
-                  clickPrimary(['continue', 'next', 'submit']);
+                  clickByLabels(['continue', 'next', 'submit'], 160);
                   return '2FA_REAUTH';
                 }
               }
 
-              // 2) 2FA Instructions / Extract Base32 Secret Key
-              if (bodyText.indexOf('instructions for setup') >= 0 || bodyText.indexOf('copy the key') >= 0 || bodyText.indexOf('authentication app') >= 0) {
-                var keyMatch = (document.body.innerText || '').match(/\b([A-Z2-7]{16,32}|([A-Z2-7]{4}\s+){3,}[A-Z2-7]{4})\b/);
-                var enterBtn = clickPrimary(['enter code', 'continue', 'next']);
-                if (keyMatch) return '2FA_KEY:' + keyMatch[0].replace(/\s+/g, '');
-                if (enterBtn) return '2FA_SETUP_CLICK';
+              // 8) 2FA Step 1 / Account Center landing: "Set up extra protection" / Choose account
+              if (window.location.href.indexOf('accountscenter') >= 0 ||
+                  bodyText.indexOf('extra protection') >= 0 ||
+                  bodyText.indexOf('add an extra') >= 0) {
+                if (!canRunStep('2fa_intro_' + sig, 1300)) return 'WAIT_2FA_INTRO';
+                var picked = clickByLabels(['continue', 'next', 'get started', 'set up', 'facebook'], 120);
+                return picked ? ('2FA_INTRO:' + picked) : 'IDLE_2FA_INTRO';
               }
 
-              // 3) 2FA Enter 6-digit code
-              if (bodyText.indexOf('6-digit code') >= 0 || bodyText.indexOf('authentication app') >= 0) {
-                var codeBox = inputs.find(function(el) {
-                  var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                  return m.indexOf('code') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
+              // 9) Confirmation OTP screen ("Enter the confirmation code")
+              if (bodyText.indexOf('confirmation code') >= 0 || bodyText.indexOf('confirm your account') >= 0) {
+                var otpBox = inputs.find(function(el) {
+                  var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                  return m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
                 });
-                if (codeBox && '$escTotp'.length === 6) {
-                  setVal(codeBox, '$escTotp');
-                  clickPrimary(['next', 'continue', 'confirm']);
-                  return '2FA_SUBMIT_CODE:$escTotp';
+                if (otpBox) {
+                  if ('$escOtp'.length >= 4 && norm(otpBox.value) === norm('$escOtp')) {
+                    if (!canRunStep('otp_next_' + '$escOtp', 1800)) return 'WAIT_OTP_NEXT';
+                    clickByLabels(['next', 'continue', 'confirm'], 120);
+                    return 'OTP_SUBMITTED';
+                  }
+                  return 'NEED_TYPE_OTP';
                 }
               }
 
-              // 4) 2FA Enabled confirmation screen
-              if (bodyText.indexOf('two-factor authentication is on') >= 0 || bodyText.indexOf('2fa enabled') >= 0 || bodyText.indexOf('done') >= 0 && bodyText.indexOf('authentication') >= 0) {
-                clickPrimary(['done', 'finish']);
-                return '2FA_COMPLETE';
+              // 10) "Confirm your mobile number" -> MUST select Send code via SMS then Continue!
+              if (bodyText.indexOf('send code via sms') >= 0 || bodyText.indexOf('send code via whatsapp') >= 0) {
+                if (!canRunStep('sms_method_' + sig, 1800)) return 'WAIT_SMS_PICK';
+                clickByLabels(['send code via sms'], 0);
+                clickByLabels(['continue', 'next'], 240);
+                return 'PICKED_SMS_OTP';
               }
 
-              // 5) Registration Name Step
-              var firstEl = inputs.find(function(el) {
-                var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return m.indexOf('first') >= 0;
-              });
-              var lastEl = inputs.find(function(el) {
-                var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return m.indexOf('last') >= 0 || m.indexOf('surname') >= 0;
-              });
-              if (firstEl || lastEl) {
-                if (firstEl && !firstEl.value) setVal(firstEl, '$escFirst');
-                if (lastEl && !lastEl.value) setVal(lastEl, '$escLast');
-                clickPrimary(['next', 'continue']);
-                return 'FILLED_NAME';
+              // 11) "Agree to Facebook's terms and policies" -> I agree
+              if (bodyText.indexOf('terms and policies') >= 0 || bodyText.indexOf('by tapping i agree') >= 0) {
+                if (!canRunStep('i_agree_' + sig, 3500)) return 'CREATING_ACCOUNT';
+                clickByLabels(['i agree', 'agree', 'create account'], 80);
+                return 'CLICKED_I_AGREE';
               }
 
-              // 6) Registration Phone Step (Needs Typed Col A Number!)
-              var phoneEl = inputs.find(function(el) {
-                var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return el.type === 'tel' || m.indexOf('phone') >= 0 || m.indexOf('mobile') >= 0 || m.indexOf('reg_email') >= 0;
-              });
-              if (phoneEl && bodyText.indexOf('confirmation code') < 0) {
-                return 'NEED_TYPE_PHONE';
+              // 12) "Turn on notifications" -> Skip
+              if (bodyText.indexOf('turn on notifications') >= 0) {
+                if (!canRunStep('notif_skip', 1400)) return 'WAIT_NOTIF';
+                clickByLabels(['skip', 'not now'], 60);
+                return 'SKIPPED_NOTIF';
               }
 
-              // 7) Registration Password Step
-              var passEl = inputs.find(function(el) {
-                var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return el.type === 'password' || m.indexOf('pass') >= 0;
-              });
-              if (passEl) {
-                setVal(passEl, '$escPass');
-                clickPrimary(['sign up', 'next', 'continue', 'create']);
-                return 'FILLED_PASS';
+              // 13) "Create a password"
+              if (bodyText.indexOf('create a password') >= 0 || inputs.some(function(el) { return el.type === 'password'; })) {
+                var passEl = inputs.find(function(el) {
+                  var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                  return el.type === 'password' || m.indexOf('password') >= 0;
+                });
+                if (passEl) {
+                  if (!canRunStep('pass_' + sig, 1400)) return 'WAIT_PASS';
+                  setVal(passEl, '$escPass');
+                  clickByLabels(['next', 'sign up', 'continue', 'create'], 180);
+                  return 'FILLED_PASS';
+                }
               }
 
-              // 8) Confirmation OTP Step (Needs Typed Col B OTP!)
-              var otpEl = inputs.find(function(el) {
-                var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || bodyText.indexOf('confirmation code') >= 0;
-              });
-              if (otpEl) {
-                return 'NEED_TYPE_OTP';
+              // 14) "What's your mobile number?" -> Needs char-by-char typed Col A Number
+              if ((bodyText.indexOf('mobile number') >= 0 || bodyText.indexOf('phone number') >= 0) &&
+                  bodyText.indexOf('confirmation code') < 0 &&
+                  bodyText.indexOf('confirm your mobile') < 0) {
+                var phoneEl = inputs.find(function(el) {
+                  var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                  return el.type === 'tel' || el.type === 'text' || m.indexOf('mobile') >= 0 || m.indexOf('phone') >= 0;
+                });
+                if (phoneEl) {
+                  if ('$escPhone'.length >= 5 && norm(phoneEl.value) === norm('$escPhone')) {
+                    if (!canRunStep('phone_next_' + '$escPhone', 1500)) return 'WAIT_PHONE_NEXT';
+                    clickByLabels(['next', 'continue'], 120);
+                    return 'PHONE_SUBMITTED';
+                  }
+                  return 'NEED_TYPE_PHONE';
+                }
               }
 
-              // 9) DOB Dropdowns if present
+              // 15) "What's your gender?" -> Select Female / Male then Next
+              if (bodyText.indexOf('gender') >= 0 && bodyText.indexOf('female') >= 0 && bodyText.indexOf('male') >= 0) {
+                if (!canRunStep('gender_' + sig, 1400)) return 'WAIT_GENDER';
+                var pickedGender = ('$escFirst' === 'Tanvir' || '$escFirst' === 'Rafiul') ? 'male' : 'female';
+                clickByLabels([pickedGender], 0);
+                clickByLabels(['next', 'continue'], 220);
+                return 'FILLED_GENDER:' + pickedGender;
+              }
+
+              // 16) "How old are you?" -> Type Age then Next
+              if (bodyText.indexOf('how old are you') >= 0 && inputs.length > 0) {
+                if (!canRunStep('age_' + sig, 1400)) return 'WAIT_AGE';
+                setVal(inputs[0], '$escAge');
+                clickByLabels(['next', 'continue'], 180);
+                return 'FILLED_AGE:$escAge';
+              }
+
+              // 17) "What's your date of birth?" -> Legacy dropdowns OR click Next into "How old are you?"
               var daySel = document.querySelector('select[name="birthday_day"]');
               var monthSel = document.querySelector('select[name="birthday_month"]');
               var yearSel = document.querySelector('select[name="birthday_year"]');
               if (daySel && monthSel && yearSel) {
+                if (!canRunStep('dob_sel', 1400)) return 'WAIT_DOB_SEL';
                 daySel.value = '14'; monthSel.value = '5'; yearSel.value = '2001';
                 daySel.dispatchEvent(new Event('change', { bubbles: true }));
                 monthSel.dispatchEvent(new Event('change', { bubbles: true }));
                 yearSel.dispatchEvent(new Event('change', { bubbles: true }));
-                clickPrimary(['next', 'continue']);
+                clickByLabels(['next', 'continue'], 140);
                 return 'FILLED_DOB';
               }
+              if (bodyText.indexOf('date of birth') >= 0) {
+                if (!canRunStep('dob_bloks_' + sig, 1100)) return 'WAIT_DOB_NEXT';
+                clickByLabels(['use age', 'next', 'continue'], 80);
+                return 'ADVANCING_DOB';
+              }
 
-              // 10) Notifications / Home -> Kick off 2FA route when UID exists
-              var clicked = clickPrimary(['ok', 'continue', 'next', 'skip', 'send code']);
-              return clicked ? ('CLICKED:' + clicked) : 'IDLE_PAGE';
+              // 18) "What's your name?" -> First name + Surname then Next
+              if (bodyText.indexOf('your name') >= 0 ||
+                  inputs.some(function(el) {
+                    var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                    return m.indexOf('first') >= 0 || m.indexOf('surname') >= 0;
+                  })) {
+                var firstEl = inputs.find(function(el) {
+                  var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                  return m.indexOf('first') >= 0;
+                }) || (inputs.length >= 2 ? inputs[0] : null);
+                var lastEl = inputs.find(function(el) {
+                  var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                  return m.indexOf('last') >= 0 || m.indexOf('surname') >= 0;
+                }) || (inputs.length >= 2 ? inputs[1] : null);
+                if (firstEl || lastEl) {
+                  if (!canRunStep('name_' + sig, 1400)) return 'WAIT_NAME';
+                  if (firstEl) setVal(firstEl, '$escFirst');
+                  if (lastEl) setVal(lastEl, '$escLast');
+                  clickByLabels(['next', 'continue'], 200);
+                  return 'FILLED_NAME';
+                }
+              }
+
+              // 19) Welcome screen ("Get started on Facebook with a Meta Account")
+              if (bodyText.indexOf('get started') >= 0) {
+                if (!canRunStep('get_started_' + sig, 1300)) return 'WAIT_START';
+                var gs = clickByLabels(['get started', 'create new account'], 60);
+                if (gs) return 'CLICKED_GET_STARTED';
+              }
+
+              return 'IDLE_PAGE';
             })();
         """.trimIndent()
 
@@ -468,6 +789,8 @@ class MainActivity : AppCompatActivity() {
                         typeStringIntoWebView("phone", colANumber) {
                             txtAutoStatus.text = "Typed Col A Number: $colANumber"
                         }
+                    } else {
+                        txtAutoStatus.text = "Add phone number in Sheet Col A!"
                     }
                 }
                 clean == "NEED_TYPE_OTP" -> {
@@ -481,22 +804,54 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 clean.startsWith("2FA_KEY:") -> {
-                    active2FaSecret = clean.removePrefix("2FA_KEY:")
-                    Toast.makeText(this, "2FA key copied", Toast.LENGTH_SHORT).show()
-                    txtAutoStatus.text = "Captured 2FA Secret Key"
+                    val key = clean.removePrefix("2FA_KEY:")
+                    saveActive2FaSecret(key)
+                    val code = computeTotp(active2FaSecret)
+                    txtAutoStatus.text = "2FA Key Captured · Live Code: $code"
                 }
-                clean.startsWith("2FA_SUBMIT_CODE:") || clean == "2FA_COMPLETE" -> {
+                clean == "NEED_2FA_KEY" -> {
+                    val clipKey = extractBase32FromText(readClipboardText())
+                    if (clipKey.length >= 16) {
+                        saveActive2FaSecret(clipKey)
+                        val code = computeTotp(clipKey)
+                        fillCodeIntoPage(code)
+                        txtAutoStatus.text = "Loaded Key from Clipboard -> $code"
+                    } else {
+                        txtAutoStatus.text = "Waiting for 2FA key..."
+                    }
+                }
+                clean.startsWith("2FA_SUBMIT_CODE:") -> {
+                    twoFaSubmittedAtMs = System.currentTimeMillis()
+                    txtAutoStatus.text = "Verifying 2FA Code..."
+                }
+                clean == "2FA_COMPLETE" -> {
                     twoFaDoneForSession = true
                     txtAutoStatus.text = "2FA Enabled! Saving account..."
                 }
-                !uid.isNullOrEmpty() && !twoFaDoneForSession && (clean == "IDLE_PAGE" || clean.contains("skip")) -> {
-                    if (!webView.url.orEmpty().contains("two_factor")) {
+                clean == "SKIPPED_NOTIF" ||
+                    (!uid.isNullOrEmpty() && !twoFaDoneForSession && (clean == "IDLE_PAGE" || clean.startsWith("LOGIN_INFO"))) -> {
+                    val curUrl = webView.url.orEmpty()
+                    val now = System.currentTimeMillis()
+                    if (twoFaSubmittedAtMs > 0L && now - twoFaSubmittedAtMs > 3500L && !curUrl.contains("enter_code")) {
+                        twoFaDoneForSession = true
+                        txtAutoStatus.text = "2FA Verified! Saving account..."
+                    } else if (!curUrl.contains("accountscenter.facebook.com") && now - last2FaNavMs > 4500L) {
+                        last2FaNavMs = now
                         webView.loadUrl("https://accountscenter.facebook.com/password_and_security/two_factor")
-                        txtAutoStatus.text = "2FA auto started for UID $uid"
+                        txtAutoStatus.text = "Starting 2FA Auto for UID $uid..."
                     }
                 }
                 else -> {
-                    txtAutoStatus.text = "[$colANumber] $clean"
+                    val now = System.currentTimeMillis()
+                    if (twoFaSubmittedAtMs > 0L && active2FaSecret.isNotEmpty() &&
+                        now - twoFaSubmittedAtMs > 4000L &&
+                        clean != "WAIT_2FA_VERIFY" && clean != "NEED_2FA_KEY"
+                    ) {
+                        twoFaDoneForSession = true
+                        txtAutoStatus.text = "2FA Verified! Saving account..."
+                    } else {
+                        txtAutoStatus.text = if (colANumber.isNotEmpty()) "[$colANumber] $clean" else clean
+                    }
                 }
             }
         }
@@ -509,20 +864,25 @@ class MainActivity : AppCompatActivity() {
         val escVal = value.replace("'", "\\'")
         val js = """
             (function() {
+              function isVisible(el) {
+                if (!el) return false;
+                var r = el.getBoundingClientRect();
+                return r.width > 6 && r.height > 6 && el.getAttribute('aria-hidden') !== 'true';
+              }
               var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
-                return el.offsetParent !== null && el.type !== 'hidden';
+                return el.type !== 'hidden' && isVisible(el);
               });
               var target = null;
               if ('$mode' === 'phone') {
                 target = inputs.find(function(el) {
                   var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
                   return el.type === 'tel' || m.indexOf('phone') >= 0 || m.indexOf('mobile') >= 0 || m.indexOf('reg_email') >= 0;
-                });
+                }) || inputs[0];
               } else {
                 target = inputs.find(function(el) {
                   var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                  return m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || el.type === 'text' || el.type === 'tel';
-                });
+                  return m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
+                }) || inputs[0];
               }
               if (!target) return 'NO_INPUT';
               target.focus();
@@ -534,16 +894,19 @@ class MainActivity : AppCompatActivity() {
               var t = setInterval(function() {
                 if (idx >= text.length) {
                   clearInterval(t);
-                  var btns = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]'));
-                  for (var i = 0; i < btns.length; i++) {
-                    var b = btns[i];
-                    if (b.offsetParent === null) continue;
-                    var lbl = (b.innerText || b.value || '').trim().toLowerCase();
-                    if (lbl === 'next' || lbl === 'continue' || lbl === 'confirm') {
-                      b.click();
-                      break;
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                  setTimeout(function() {
+                    var btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
+                    for (var i = 0; i < btns.length; i++) {
+                      var b = btns[i];
+                      if (!isVisible(b)) continue;
+                      var lbl = (b.innerText || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                      if (lbl === 'next' || lbl === 'continue' || lbl === 'confirm') {
+                        b.click();
+                        break;
+                      }
                     }
-                  }
+                  }, 180);
                   return;
                 }
                 var ch = text.charAt(idx);
@@ -560,7 +923,7 @@ class MainActivity : AppCompatActivity() {
             handler.postDelayed({
                 isTypingBusy = false
                 onComplete()
-            }, (value.length * 42L) + 180L)
+            }, (value.length * 42L) + 380L)
         }
     }
 
