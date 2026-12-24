@@ -106,7 +106,7 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         edtSheetUrl.setText(prefs.getString("sheet_url", "") ?: "")
-        val tg = prefs.getString("telegram_id", "$cleanHandle") ?: "$cleanHandle"
+        val tg = prefs.getString("telegram_id", "@JulianStone07") ?: "@JulianStone07"
         txtTelegramOwner.text = "Telegram: $tg"
 
         setupWebView()
@@ -723,7 +723,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTelegramDialog() {
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        val cur = prefs.getString("telegram_id", "$cleanHandle") ?: "$cleanHandle"
+        val cur = prefs.getString("telegram_id", "@JulianStone07") ?: "@JulianStone07"
         val input = EditText(this).apply { setText(cur) }
         AlertDialog.Builder(this)
             .setTitle("Owner Telegram ID")
