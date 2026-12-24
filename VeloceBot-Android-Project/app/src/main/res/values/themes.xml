@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VeloceBot" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/vb_indigo</item>
+        <item name="colorPrimaryVariant">@color/vb_surface</item>
+        <item name="colorOnPrimary">@color/vb_text_primary</item>
+        <item name="android:statusBarColor">@color/vb_obsidian</item>
+        <item name="android:navigationBarColor">@color/vb_obsidian</item>
+    </style>
+</resources>
