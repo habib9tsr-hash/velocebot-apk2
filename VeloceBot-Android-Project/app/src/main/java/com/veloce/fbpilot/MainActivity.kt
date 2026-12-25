@@ -4,10 +4,20 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -17,9 +27,12 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -53,15 +66,31 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStartAuto: Button
     private lateinit var btnSheetStartAuto: Button
     private lateinit var btn2faCode: Button
+    private lateinit var chkEnable2Fa: CheckBox
+    private lateinit var chkEnablePage: CheckBox
+    private lateinit var btnCreatePage: Button
+    private lateinit var btnPageNames: Button
+
+    private val batchNumInputs = ArrayList<EditText>()
+    private val batchOtpInputs = ArrayList<EditText>()
 
     private var desktopMode = false
     private val prefsName = "velocebot_prefs"
     private val handler = Handler(Looper.getMainLooper())
     private var autoRunning = false
+    private var pageAutoCreating = false
     private var isTypingBusy = false
+    private var enable2Fa = true
+    private var enablePage = false
+    private var otpTypedForRow = false
+    private var signupOtpVerified = false
     private var active2FaSecret = ""
     private var twoFaSubmittedAtMs = 0L
     private var twoFaDoneForSession = false
+    private var pageDoneForSession = false
+    private var lastPageNavMs = 0L
+    private var activeBoundNumber = ""
+    private var phoneSubmittedAtMs = 0L
     private var activeMirrorUrl = "https://m.facebook.com/reg/"
     private var lastSheetPollMs = 0L
     private var last2FaNavMs = 0L
@@ -71,10 +100,12 @@ class MainActivity : AppCompatActivity() {
 
     private val firstNames = listOf("Ayesha", "Nusrat", "Farhana", "Sadia", "Mehjabin", "Sabina", "Tanvir", "Rafiul")
     private val surnames = listOf("Chowdhury", "Jahan", "Rahman", "Akter", "Karim", "Islam", "Ahmed", "Hossain")
+    private val pagePrefixes = listOf("Urban Pulse", "Daily Lifestyle Hub", "Trend Craft Studio", "Metro Spark", "Nova Visuals", "Echo Vibes")
 
     private var activeFirstName = firstNames.first()
     private var activeSurname = surnames.first()
     private var activeAge = "26"
+    private var activePageName = "Urban Pulse Hub"
 
     // High-speed 350ms engine loop
     private val autoLoopRunnable = object : Runnable {
@@ -82,6 +113,14 @@ class MainActivity : AppCompatActivity() {
             if (!autoRunning) return
             stepAutoCollect()
             handler.postDelayed(this, 350)
+        }
+    }
+
+    private val pageLoopRunnable = object : Runnable {
+        override fun run() {
+            if (!pageAutoCreating) return
+            stepCreatePage()
+            handler.postDelayed(this, 800)
         }
     }
 
@@ -119,18 +158,476 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         edtSheetUrl.setText(prefs.getString("sheet_url", "") ?: "")
         active2FaSecret = prefs.getString("active_2fa_secret", "") ?: ""
-        val tg = prefs.getString("telegram_id", "@JulianStone07") ?: "@JulianStone07"
-        txtTelegramOwner.text = "Telegram: $tg"
+        enable2Fa = prefs.getBoolean("enable_2fa", true)
+        enablePage = prefs.getBoolean("enable_page", false)
+        val tg = prefs.getString("telegram_id", "@torikul0007") ?: "@torikul0007"
+        txtTelegramOwner.text = "TG: $tg"
+
+        setupBrandAndDynamicUi()
         update2FaButtonDisplay()
 
         setupWebView()
         setupControls()
         refreshSheetList()
+        syncBatchInputsFromSheet()
         webView.loadUrl(activeMirrorUrl)
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun createBlackVenomBadgeBitmap(): Bitmap {
+        val size = 128
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B0F19")
+            style = Paint.Style.FILL
+        }
+        canvas.drawRoundRect(RectF(4f, 4f, size - 4f, size - 4f), 28f, 28f, bgPaint)
+
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#10B981")
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+        }
+        canvas.drawRoundRect(RectF(6f, 6f, size - 6f, size - 6f), 26f, 26f, rimPaint)
+
+        val shield = Path().apply {
+            moveTo(64f, 18f)
+            lineTo(106f, 34f)
+            lineTo(98f, 82f)
+            lineTo(64f, 110f)
+            lineTo(30f, 82f)
+            lineTo(22f, 34f)
+            close()
+        }
+        val shieldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#112233")
+            style = Paint.Style.FILL
+        }
+        canvas.drawPath(shield, shieldPaint)
+        canvas.drawPath(shield, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#38BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+        })
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#10B981")
+            textSize = 46f
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        canvas.drawText("BV", 64f, 80f, textPaint)
+        return bmp
+    }
+
+    private fun setupBrandAndDynamicUi() {
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+
+        // 1) Update header title to "BlackVenom FB Creator" + add cobra-shield BV logo badge
+        val stripRow = txtTelegramOwner.parent as? LinearLayout
+        if (stripRow != null && stripRow.childCount > 0) {
+            val brandTv = stripRow.getChildAt(0) as? TextView
+            if (brandTv != null) {
+                brandTv.text = "BlackVenom FB Creator"
+                brandTv.textSize = 12.5f
+            }
+            val logoView = ImageView(this).apply {
+                setImageBitmap(createBlackVenomBadgeBitmap())
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                    marginEnd = dp(6)
+                }
+            }
+            stripRow.addView(logoView, 0)
+        }
+
+        // 2) Add "Names", "+ Page", "[ ] Page" & "[x] 2FA" controls neatly under txtAutoStatus
+        btnPageNames = Button(this).apply {
+            text = "Names"
+            textSize = 10f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#E0F2FE"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#162338"))
+            setPadding(dp(7), 0, dp(7), 0)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(26)
+            ).apply { marginEnd = dp(4) }
+            setOnClickListener { showPageNamesDialog() }
+        }
+
+        btnCreatePage = Button(this).apply {
+            text = "+ Page"
+            textSize = 10f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#38BDF8"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#0F2438"))
+            setPadding(dp(7), 0, dp(7), 0)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(26)
+            ).apply { marginEnd = dp(4) }
+            setOnClickListener { toggleCreatePageOnCurrentId() }
+        }
+
+        chkEnablePage = CheckBox(this).apply {
+            text = "Page"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#38BDF8"))
+            buttonTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+            isChecked = enablePage
+            setPadding(dp(2), 0, dp(4), 0)
+            setOnCheckedChangeListener { _, isChecked ->
+                enablePage = isChecked
+                prefs.edit().putBoolean("enable_page", isChecked).apply()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (isChecked) "Auto Page ON (Digital creator)" else "Auto Page OFF",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        chkEnable2Fa = CheckBox(this).apply {
+            text = "2FA"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#10B981"))
+            buttonTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
+            isChecked = enable2Fa
+            setPadding(dp(2), 0, dp(2), 0)
+            setOnCheckedChangeListener { _, isChecked ->
+                enable2Fa = isChecked
+                prefs.edit().putBoolean("enable_2fa", isChecked).apply()
+                txtAutoStatus.text = if (isChecked) {
+                    "2FA Checked ON (Signup + 2FA Auto)"
+                } else {
+                    "2FA Unchecked OFF (Skip 2FA · Signup + OTP Only)"
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    if (isChecked) "2FA Auto ON" else "2FA OFF (Skip 2FA)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        val headerBox = txtAutoStatus.parent as? LinearLayout
+        if (headerBox != null) {
+            val idx = headerBox.indexOfChild(txtAutoStatus)
+            if (idx >= 0) {
+                headerBox.removeView(txtAutoStatus)
+                val statusWrap = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(4) }
+                }
+                txtAutoStatus.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                txtAutoStatus.text = if (enable2Fa) "Ready · BlackVenom + 2FA ON" else "Ready · BlackVenom (2FA OFF)"
+                val togglesRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(3) }
+                }
+                val spacer = View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                }
+                togglesRow.addView(btnPageNames)
+                togglesRow.addView(btnCreatePage)
+                togglesRow.addView(spacer)
+                togglesRow.addView(chkEnablePage)
+                togglesRow.addView(chkEnable2Fa)
+                statusWrap.addView(txtAutoStatus)
+                statusWrap.addView(togglesRow)
+                headerBox.addView(statusWrap, idx)
+            }
+        }
+
+        // 2b) Add Sheet Format Vault Controls (A: UID | B: Password | C: Cookies | D: 2FA) in Vault tab
+        val sheetVaultBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#12131D"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        sheetVaultBar.addView(TextView(this).apply {
+            text = "Success Sheet: Col A = UID · Col B = Pass · Col C = Cookies · Col D = 2FA"
+            setTextColor(Color.parseColor("#10B981"))
+            textSize = 11f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
+        })
+        val vaultBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val btnCopySheetTsv = Button(this).apply {
+            text = "Copy Sheet (A-D)"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#04150F"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                val arr = JSONArray(prefs.getString("saved_accounts", "[]") ?: "[]")
+                if (arr.length() == 0) {
+                    Toast.makeText(this@MainActivity, "No successful accounts saved yet", Toast.LENGTH_SHORT).show()
+                } else {
+                    val sb = StringBuilder()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        if (i > 0) sb.append("\n")
+                        sb.append(obj.optString("uid")).append("\t")
+                          .append(obj.optString("password")).append("\t")
+                          .append(obj.optString("cookies")).append("\t")
+                          .append(obj.optString("twoFaSecret", ""))
+                    }
+                    copyText("Sheet A-D", sb.toString())
+                    Toast.makeText(this@MainActivity, "Copied ${arr.length()} rows (A:UID B:Pass C:Cookies D:2FA)", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        val btnCopySheetCsv = Button(this).apply {
+            text = "Copy CSV (A-D)"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#4F46E5"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+            setOnClickListener {
+                val arr = JSONArray(prefs.getString("saved_accounts", "[]") ?: "[]")
+                if (arr.length() == 0) {
+                    Toast.makeText(this@MainActivity, "No successful accounts saved yet", Toast.LENGTH_SHORT).show()
+                } else {
+                    fun csvCell(s: String): String {
+                        val esc = s.replace("\"", "\"\"")
+                        return if (s.contains(",") || s.contains("\"") || s.contains("\n")) "\"$esc\"" else s
+                    }
+                    val sb = StringBuilder("UID,Password,Cookies,2FA\n")
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        sb.append(csvCell(obj.optString("uid"))).append(",")
+                          .append(csvCell(obj.optString("password"))).append(",")
+                          .append(csvCell(obj.optString("cookies"))).append(",")
+                          .append(csvCell(obj.optString("twoFaSecret", ""))).append("\n")
+                    }
+                    copyText("CSV Sheet", sb.toString())
+                    Toast.makeText(this@MainActivity, "Copied CSV Sheet (${arr.length()} IDs)", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        vaultBtnRow.addView(btnCopySheetTsv)
+        vaultBtnRow.addView(btnCopySheetCsv)
+        sheetVaultBar.addView(vaultBtnRow)
+        val recLogIdx = logContainer.indexOfChild(recyclerLog)
+        if (recLogIdx >= 0) {
+            logContainer.addView(sheetVaultBar, recLogIdx)
+        } else {
+            logContainer.addView(sheetVaultBar)
+        }
+
+        // 3) Add Quick 4-Slot Batch Panel (4 Numbers + 4 OTPs) into Number Sheet tab
+        val batchCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#12131D"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        batchCard.addView(TextView(this).apply {
+            text = "4-Slot Quick Batch (1 → 2 → 3 → 4 Auto)"
+            setTextColor(Color.parseColor("#F59E0B"))
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
+        })
+
+        batchNumInputs.clear()
+        batchOtpInputs.clear()
+        for (slot in 1..4) {
+            val rowLine = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+            val lbl = TextView(this).apply {
+                text = "#$slot"
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11f
+                layoutParams = LinearLayout.LayoutParams(dp(22), LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+            val edtNum = EditText(this).apply {
+                hint = "Number $slot"
+                setHintTextColor(Color.parseColor("#64748B"))
+                setTextColor(Color.parseColor("#F8FAFC"))
+                setBackgroundColor(Color.parseColor("#09090F"))
+                textSize = 11.5f
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                layoutParams = LinearLayout.LayoutParams(0, dp(32), 1.35f).apply { marginEnd = dp(5) }
+            }
+            val edtOtp = EditText(this).apply {
+                hint = "OTP $slot"
+                setHintTextColor(Color.parseColor("#64748B"))
+                setTextColor(Color.parseColor("#10B981"))
+                setBackgroundColor(Color.parseColor("#09090F"))
+                textSize = 11.5f
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                layoutParams = LinearLayout.LayoutParams(0, dp(32), 0.85f)
+            }
+            batchNumInputs.add(edtNum)
+            batchOtpInputs.add(edtOtp)
+            rowLine.addView(lbl)
+            rowLine.addView(edtNum)
+            rowLine.addView(edtOtp)
+            batchCard.addView(rowLine)
+        }
+
+        val batchBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
+        }
+        val btnSaveBatch = Button(this).apply {
+            text = "Save 4 Slots"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#04150F"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                val count = applyBatch4ToSheet(startImmediately = false)
+                Toast.makeText(this@MainActivity, "Saved $count slots to queue", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val btnRunBatch = Button(this).apply {
+            text = "Start 4 Auto"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#09090F"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#F59E0B"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+            setOnClickListener {
+                val count = applyBatch4ToSheet(startImmediately = true)
+                if (count == 0) {
+                    Toast.makeText(this@MainActivity, "Enter at least 1 Number in Slot 1", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        batchBtnRow.addView(btnSaveBatch)
+        batchBtnRow.addView(btnRunBatch)
+        batchCard.addView(batchBtnRow)
+
+        val recyclerIdx = sheetContainer.indexOfChild(recyclerSheet)
+        if (recyclerIdx >= 0) {
+            sheetContainer.addView(batchCard, recyclerIdx)
+        } else {
+            sheetContainer.addView(batchCard)
+        }
+    }
+
+    private fun applyBatch4ToSheet(startImmediately: Boolean): Int {
+        val oldArr = loadSheetArray()
+        val oldStatusMap = HashMap<String, JSONObject>()
+        for (i in 0 until oldArr.length()) {
+            val obj = oldArr.getJSONObject(i)
+            val key = obj.optString("number").trim()
+            if (key.isNotEmpty()) oldStatusMap[key] = obj
+        }
+
+        val enteredPairs = mutableListOf<Pair<String, String>>()
+        for (i in 0 until 4) {
+            val num = batchNumInputs.getOrNull(i)?.text?.toString()?.trim() ?: ""
+            val otp = cleanOtpCode(batchOtpInputs.getOrNull(i)?.text?.toString()?.trim() ?: "")
+            if (num.isNotEmpty()) {
+                enteredPairs.add(Pair(num, otp))
+            }
+        }
+        if (enteredPairs.isEmpty()) return 0
+
+        val nextArr = JSONArray()
+        val enteredNumbers = HashSet<String>()
+        for ((num, otp) in enteredPairs) {
+            enteredNumbers.add(num)
+            val prev = oldStatusMap[num]
+            val prevStatus = prev?.optString("status", "pending") ?: "pending"
+            nextArr.put(JSONObject().apply {
+                put("number", num)
+                put("otp", if (otp.isNotEmpty()) otp else (prev?.optString("otp", "") ?: ""))
+                put("status", if (prevStatus == "done") "done" else "pending")
+                put("uid", prev?.optString("uid", "") ?: "")
+                put("twoFaSecret", prev?.optString("twoFaSecret", "") ?: "")
+            })
+        }
+        // Keep any additional sheet rows beyond the 4 slots
+        for (i in 0 until oldArr.length()) {
+            val obj = oldArr.getJSONObject(i)
+            val num = obj.optString("number").trim()
+            if (num.isNotEmpty() && !enteredNumbers.contains(num)) {
+                nextArr.put(obj)
+            }
+        }
+        saveSheetArray(nextArr)
+
+        if (startImmediately) {
+            switchTab("browser")
+            if (!autoRunning) startAutoCollect()
+        }
+        return enteredPairs.size
+    }
+
+    private fun syncBatchInputsFromSheet() {
+        val arr = loadSheetArray()
+        for (i in 0 until 4) {
+            val edtN = batchNumInputs.getOrNull(i) ?: continue
+            val edtO = batchOtpInputs.getOrNull(i) ?: continue
+            if (i < arr.length()) {
+                val obj = arr.getJSONObject(i)
+                edtN.setText(obj.optString("number", ""))
+                edtO.setText(obj.optString("otp", ""))
+            }
+        }
+    }
+
+    private fun cleanOtpCode(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val digitsMatch = Regex("\\b(\\d{4,8})\\b").find(trimmed)?.groupValues?.get(1)
+        if (!digitsMatch.isNullOrEmpty()) return digitsMatch
+        val onlyDigits = trimmed.filter { it.isDigit() }
+        return if (onlyDigits.length in 4..8) onlyDigits else trimmed
     }
 
     override fun onDestroy() {
         stopAutoCollect()
+        stopCreatePage()
         super.onDestroy()
     }
 
@@ -249,28 +746,190 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showManual2FaGeneratorDialog() {
-        val input = EditText(this).apply {
-            hint = "Paste 2FA Secret Key (e.g. T7D3 GPDJ QIFJ UC6S)"
-            setText(active2FaSecret)
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#12131D"))
+            setPadding(dp(16), dp(14), dp(16), dp(10))
         }
-        AlertDialog.Builder(this)
-            .setTitle("2FA Key -> Code Generator")
-            .setView(input)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Generate & Fill") { _, _ ->
-                val clean = extractBase32FromText(input.text.toString().trim())
-                if (clean.length < 16) {
-                    Toast.makeText(this, "Enter 16+ char 2FA Base32 key (not SMS OTP)", Toast.LENGTH_SHORT).show()
-                } else {
-                    saveActive2FaSecret(clean)
-                    val code = computeTotp(clean)
-                    copyText("2FA Code", code)
-                    fillCodeIntoPage(code, andSubmit = true)
-                    txtAutoStatus.text = "2FA Code $code generated & filled"
-                    Toast.makeText(this, "2FA Code: $code copied!", Toast.LENGTH_SHORT).show()
-                }
+        val subtitle = TextView(this).apply {
+            text = "Paste 2FA Secret Key to generate live 6-digit TOTP code offline"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11.5f
+        }
+        val edtKey = EditText(this).apply {
+            hint = "2FA Secret Key (e.g. T7D3 GPDJ QIFJ UC6S)"
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setBackgroundColor(Color.parseColor("#09090F"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setText(active2FaSecret)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val txtLiveCode = TextView(this).apply {
+            text = "------"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#10B981"))
+            setBackgroundColor(Color.parseColor("#09090F"))
+            setPadding(dp(10), dp(12), dp(10), dp(8))
+            textSize = 26f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        val txtCountdown = TextView(this).apply {
+            text = "Enter 16+ char Base32 secret key"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11.5f
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 30
+            progress = 30
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(6)
+            ).apply { bottomMargin = dp(8) }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val btnPasteKey = Button(this).apply {
+            text = "Paste Key"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1C1E2E"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(5) }
+        }
+        val btnCopyOnly = Button(this).apply {
+            text = "Copy Code"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#6366F1"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(5) }
+        }
+        val btnFillFb = Button(this).apply {
+            text = "Fill & Next"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#04150F"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+        }
+        btnRow.addView(btnPasteKey)
+        btnRow.addView(btnCopyOnly)
+        btnRow.addView(btnFillFb)
+
+        wrap.addView(subtitle)
+        wrap.addView(edtKey)
+        wrap.addView(txtLiveCode)
+        wrap.addView(txtCountdown)
+        wrap.addView(progressBar)
+        wrap.addView(btnRow)
+
+        fun updateLiveDisplay() {
+            val clean = extractBase32FromText(edtKey.text.toString().trim())
+            if (clean.length >= 16) {
+                val code = computeTotp(clean)
+                val secLeft = 30 - ((System.currentTimeMillis() / 1000L) % 30L).toInt()
+                txtLiveCode.text = if (code.length == 6) code.substring(0, 3) + " " + code.substring(3) else code
+                txtCountdown.text = "Expires in ${secLeft}s · Auto-updating"
+                txtCountdown.setTextColor(Color.parseColor(if (secLeft <= 5) "#F59E0B" else "#10B981"))
+                progressBar.progress = secLeft
+            } else {
+                txtLiveCode.text = "------"
+                txtCountdown.text = "Paste 16+ char 2FA Base32 key (not SMS OTP)"
+                txtCountdown.setTextColor(Color.parseColor("#94A3B8"))
+                progressBar.progress = 0
             }
-            .show()
+        }
+
+        val tickHandler = Handler(Looper.getMainLooper())
+        var dialogActive = true
+        val tickRunnable = object : Runnable {
+            override fun run() {
+                if (!dialogActive) return
+                updateLiveDisplay()
+                tickHandler.postDelayed(this, 1000)
+            }
+        }
+
+        edtKey.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { updateLiveDisplay() }
+        })
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("BlackVenom 2FA Generator")
+            .setView(wrap)
+            .setNegativeButton("Close", null)
+            .create()
+
+        dialog.setOnDismissListener {
+            dialogActive = false
+            tickHandler.removeCallbacks(tickRunnable)
+        }
+
+        btnPasteKey.setOnClickListener {
+            val clip = readClipboardText()
+            val extracted = extractBase32FromText(clip)
+            if (extracted.isNotEmpty()) {
+                edtKey.setText(extracted)
+                saveActive2FaSecret(extracted)
+            } else {
+                edtKey.setText(clip.trim())
+            }
+            updateLiveDisplay()
+        }
+
+        btnCopyOnly.setOnClickListener {
+            val clean = extractBase32FromText(edtKey.text.toString().trim())
+            if (clean.length < 16) {
+                Toast.makeText(this, "Enter valid 16+ char 2FA key first", Toast.LENGTH_SHORT).show()
+            } else {
+                saveActive2FaSecret(clean)
+                val code = computeTotp(clean)
+                copyText("2FA Code", code)
+                txtAutoStatus.text = "2FA Code $code copied!"
+                Toast.makeText(this, "2FA Code: $code copied!", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnFillFb.setOnClickListener {
+            val clean = extractBase32FromText(edtKey.text.toString().trim())
+            if (clean.length < 16) {
+                Toast.makeText(this, "Enter valid 16+ char 2FA key (not SMS OTP)", Toast.LENGTH_SHORT).show()
+            } else {
+                saveActive2FaSecret(clean)
+                val code = computeTotp(clean)
+                copyText("2FA Code", code)
+                fillCodeIntoPage(code, andSubmit = true)
+                twoFaSubmittedAtMs = System.currentTimeMillis()
+                txtAutoStatus.text = "2FA Code $code generated & filled"
+                Toast.makeText(this, "2FA Code: $code filled & Next!", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+        }
+
+        updateLiveDisplay()
+        dialog.show()
+        tickHandler.postDelayed(tickRunnable, 1000)
     }
 
     private fun setupControls() {
@@ -316,29 +975,47 @@ class MainActivity : AppCompatActivity() {
         }
 
         btn2faCode.setOnClickListener {
-            // 1) Try scanning current page text first (if QR/Copy key screen is open)
-            webView.evaluateJavascript("(document.body && document.body.innerText) || ''") { pageText ->
-                val pageKey = extractBase32FromText(pageText ?: "")
+            // Check page & clipboard first; if on 2FA input with key -> fill & copy, otherwise open Live Generator
+            webView.evaluateJavascript(
+                "(function(){var t=(document.body&&document.body.innerText)||'';var hasBox=Array.from(document.querySelectorAll('input')).some(function(el){return el.offsetParent!==null&&el.type!=='hidden';});return JSON.stringify({t:t,hasBox:hasBox});})()"
+            ) { jsonStr ->
+                var pageText = ""
+                var hasBox = false
+                try {
+                    val parsedStr = JSONArray("[$jsonStr]").optString(0, "{}")
+                    val obj = JSONObject(parsedStr)
+                    pageText = obj.optString("t", "")
+                    hasBox = obj.optBoolean("hasBox", false)
+                } catch (_: Exception) {}
+
+                val pageKey = extractBase32FromText(pageText)
                 if (pageKey.length >= 16) {
                     saveActive2FaSecret(pageKey)
                 } else {
-                    // 2) Try Android clipboard (e.g. if user tapped Facebook's "Copy key")
                     val clipKey = extractBase32FromText(readClipboardText())
                     if (clipKey.length >= 16) {
                         saveActive2FaSecret(clipKey)
                     }
                 }
-                if (active2FaSecret.isNotEmpty()) {
+                val lowText = pageText.lowercase()
+                val on2FaEnterScreen = hasBox &&
+                    (lowText.contains("authentication app") || lowText.contains("get your code") || lowText.contains("6-digit code")) &&
+                    !lowText.contains("confirmation code")
+                if (active2FaSecret.isNotEmpty() && on2FaEnterScreen) {
                     val code = computeTotp(active2FaSecret)
                     copyText("2FA Code", code)
                     fillCodeIntoPage(code, andSubmit = true)
                     update2FaButtonDisplay()
                     txtAutoStatus.text = "2FA Code $code generated from key"
-                    Toast.makeText(this, "2FA Code: $code copied!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "2FA Code: $code filled & copied!", Toast.LENGTH_SHORT).show()
                 } else {
                     showManual2FaGeneratorDialog()
                 }
             }
+        }
+        btn2faCode.setOnLongClickListener {
+            showManual2FaGeneratorDialog()
+            true
         }
 
         findViewById<Button>(R.id.btnClear).setOnClickListener {
@@ -397,7 +1074,10 @@ class MainActivity : AppCompatActivity() {
         browserContainer.visibility = if (tab == "browser") View.VISIBLE else View.GONE
         sheetContainer.visibility = if (tab == "sheet") View.VISIBLE else View.GONE
         logContainer.visibility = if (tab == "log") View.VISIBLE else View.GONE
-        if (tab == "sheet") refreshSheetList()
+        if (tab == "sheet") {
+            refreshSheetList()
+            syncBatchInputsFromSheet()
+        }
         if (tab == "log") refreshLogList()
     }
 
@@ -405,22 +1085,196 @@ class MainActivity : AppCompatActivity() {
         if (autoRunning) stopAutoCollect() else startAutoCollect()
     }
 
+    private fun pickRandomPageName(): String {
+        val raw = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .getString("page_names_pool", "") ?: ""
+        val list = raw.split("\n", ",").map { it.trim() }.filter { it.isNotEmpty() }
+        return if (list.isNotEmpty()) {
+            list.random()
+        } else {
+            "${pagePrefixes.random()} ${(10..99).random()}"
+        }
+    }
+
+    private fun showPageNamesDialog() {
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val cur = prefs.getString(
+            "page_names_pool",
+            "Urban Pulse Studio\nDaily Craft Hub\nMetro Spark Media\nEcho Visuals BD"
+        ) ?: ""
+        val input = EditText(this).apply {
+            setText(cur)
+            hint = "Paste many Page Names (one per line or comma separated)"
+            minLines = 6
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Page Names Pool (Random Pick)")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save Names") { _, _ ->
+                val txt = input.text.toString()
+                prefs.edit().putString("page_names_pool", txt).apply()
+                val cnt = txt.split("\n", ",").map { it.trim() }.filter { it.isNotEmpty() }.size
+                Toast.makeText(this, "Saved $cnt Page Names (Digital creator)", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun toggleCreatePageOnCurrentId() {
+        if (pageAutoCreating) {
+            stopCreatePage()
+            return
+        }
+        val uid = extractUid()
+        if (uid.isNullOrEmpty()) {
+            Toast.makeText(this, "Login or create an FB ID first!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (autoRunning) stopAutoCollect()
+        activePageName = pickRandomPageName()
+        pageAutoCreating = true
+        btnCreatePage.text = "Stop Page"
+        txtAutoStatus.text = "Creating FB Page: $activePageName (Digital creator)..."
+        switchTab("browser")
+        webView.loadUrl("https://m.facebook.com/pages/create/")
+        handler.removeCallbacks(pageLoopRunnable)
+        handler.postDelayed(pageLoopRunnable, 900)
+    }
+
+    private fun stopCreatePage() {
+        pageAutoCreating = false
+        handler.removeCallbacks(pageLoopRunnable)
+        if (::btnCreatePage.isInitialized) btnCreatePage.text = "+ Page"
+        txtAutoStatus.text = "Page Creator stopped"
+    }
+
+    private fun stepCreatePage(inAutoCollect: Boolean = false) {
+        if (!inAutoCollect && !pageAutoCreating) return
+        val escPage = activePageName.replace("'", "\\'")
+        val js = """
+            (function() {
+              function norm(s) { return (s || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
+              function isVis(el) { if (!el) return false; var r = el.getBoundingClientRect(); return r.width > 6 && r.height > 6; }
+              function setV(el, val) {
+                if (!el || !val) return false;
+                if (el.value === val) return true;
+                el.focus();
+                if (el._valueTracker) el._valueTracker.setValue('');
+                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                setter.call(el, val);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+              }
+              function tap(labels) {
+                var els = Array.from(document.querySelectorAll('button,[role="button"],[role="option"],[role="listitem"],a,[tabindex="0"],input[type="submit"],[data-bloks-name]')).filter(isVis);
+                for (var p = 0; p < 2; p++) {
+                  for (var j = 0; j < labels.length; j++) {
+                    for (var i = 0; i < els.length; i++) {
+                      var t = norm(els[i].innerText || els[i].value || els[i].getAttribute('aria-label') || '');
+                      if (!t || t.length > 60) continue;
+                      if ((p === 0 && t === labels[j]) || (p === 1 && t.indexOf(labels[j]) >= 0)) {
+                        els[i].click();
+                        return t;
+                      }
+                    }
+                  }
+                }
+                return '';
+              }
+              var body = norm(document.body ? document.body.innerText : '');
+              if (!body || body.length < 4) return 'PAGE_LOADING';
+              var now = Date.now();
+              if (!window.__vbPageThrottle) window.__vbPageThrottle = { sig: '', ts: 0 };
+              if (window.__vbPageThrottle.sig === body.slice(0, 90) && now - window.__vbPageThrottle.ts < 1400) return 'PAGE_WAIT';
+              window.__vbPageThrottle = { sig: body.slice(0, 90), ts: now };
+
+              var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) { return el.type !== 'hidden' && isVis(el); });
+              if (body.indexOf('get started') >= 0 && body.indexOf('page') >= 0 && inputs.length === 0) {
+                tap(['get started', 'create page']);
+                return 'PAGE_GET_STARTED';
+              }
+              if ((body.indexOf('name your page') >= 0 || body.indexOf('page name') >= 0) && inputs.length > 0) {
+                setV(inputs[0], '$escPage');
+                setTimeout(function() { tap(['next', 'continue']); }, 250);
+                return 'PAGE_NAMED';
+              }
+              if (body.indexOf('category') >= 0 || body.indexOf('what category') >= 0) {
+                var catAlreadyPicked = body.indexOf('digital creator') >= 0 && inputs.every(function(el) { return norm(el.value) !== 'digital creator'; });
+                if (inputs.length > 0 && norm(inputs[0].value).indexOf('digital creator') < 0 && !catAlreadyPicked) {
+                  setV(inputs[0], 'Digital creator');
+                  setTimeout(function() { tap(['digital creator']); }, 520);
+                  return 'PAGE_TYPING_DIGITAL_CREATOR';
+                }
+                var pickedSug = tap(['digital creator']);
+                if (pickedSug) {
+                  setTimeout(function() { tap(['create page', 'create', 'next']); }, 350);
+                  return 'PAGE_PICKED_DIGITAL_CREATOR';
+                }
+                var created = tap(['create page', 'create', 'next']);
+                return 'PAGE_CAT:' + created;
+              }
+              if (body.indexOf('finish setting up your page') >= 0 || body.indexOf('customize your page') >= 0 || body.indexOf('invite friends') >= 0 || body.indexOf('tell people about') >= 0) {
+                var fin = tap(['done', 'next', 'skip']);
+                if (fin === 'done') return 'PAGE_CREATED_DONE';
+                return 'PAGE_STEP:' + fin;
+              }
+              if (body.indexOf('welcome to your new page') >= 0 || body.indexOf('switch to') >= 0 || (body.indexOf('$escPage'.toLowerCase()) >= 0 && body.indexOf('posts') >= 0)) {
+                return 'PAGE_CREATED_DONE';
+              }
+              var anyTap = tap(['done', 'create page', 'create', 'next', 'skip']);
+              return anyTap ? ('PAGE_TAP:' + anyTap) : 'PAGE_IDLE';
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(js) { res ->
+            val st = res?.trim('"') ?: "PAGE_IDLE"
+            if (inAutoCollect) {
+                if (st == "PAGE_CREATED_DONE") {
+                    pageDoneForSession = true
+                    txtAutoStatus.text = "Page Created ($activePageName)! Saving..."
+                } else {
+                    txtAutoStatus.text = "Auto Page ($activePageName): $st"
+                }
+            } else {
+                when (st) {
+                    "PAGE_CREATED_DONE" -> {
+                        stopCreatePage()
+                        txtAutoStatus.text = "Page Created: $activePageName (Digital creator)"
+                        Toast.makeText(this, "FB Page Created: $activePageName", Toast.LENGTH_LONG).show()
+                    }
+                    else -> txtAutoStatus.text = "Page ($activePageName): $st"
+                }
+            }
+        }
+    }
+
     private fun startAutoCollect() {
+        if (pageAutoCreating) stopCreatePage()
         val next = getNextPendingSheetRow()
         if (next == null) {
-            Toast.makeText(this, "Add rows to Number Sheet (Col A & Col B)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Add pending rows to Number Sheet (Col A & Col B)", Toast.LENGTH_SHORT).show()
             switchTab("sheet")
             return
         }
         autoRunning = true
         isTypingBusy = false
+        activeBoundNumber = next.optString("number").trim()
+        otpTypedForRow = false
+        signupOtpVerified = false
+        twoFaDoneForSession = false
+        twoFaSubmittedAtMs = 0L
+        pageDoneForSession = false
+        lastPageNavMs = 0L
+        phoneSubmittedAtMs = 0L
+        activePageName = pickRandomPageName()
         clearActive2FaSecret()
         activeFirstName = firstNames.random()
         activeSurname = surnames.random()
         activeAge = (23..33).random().toString()
         btnStartAuto.text = "Stop Auto"
         btnSheetStartAuto.text = "Stop Auto"
-        txtAutoStatus.text = "Turbo Run -> Col A: ${next.optString("number")}"
+        txtAutoStatus.text = "Run -> $activeBoundNumber (${if (enable2Fa) "2FA" else "No 2FA"}${if (enablePage) " + Page" else ""})"
         handler.removeCallbacks(autoLoopRunnable)
         handler.post(autoLoopRunnable)
     }
@@ -441,23 +1295,58 @@ class MainActivity : AppCompatActivity() {
         val row = getNextPendingSheetRow()
         if (row == null) {
             stopAutoCollect()
-            txtAutoStatus.text = "All Sheet rows collected!"
-            Toast.makeText(this, "All rows collected!", Toast.LENGTH_LONG).show()
+            txtAutoStatus.text = "All queued numbers completed!"
+            Toast.makeText(this, "All queued numbers completed!", Toast.LENGTH_LONG).show()
             return
         }
 
+        // Strict Number <-> OTP pairing: ONLY use Col A & Col B from THIS exact row!
         val colANumber = row.optString("number").trim()
-        val colBOtp = row.optString("otp").trim()
-        val uid = extractUid()
-
-        // If logged in & 2FA finished -> save with 2FA key, reset cookies, next row immediately
-        if (!uid.isNullOrEmpty() && twoFaDoneForSession) {
-            val cookies = getAllCookies()
-            saveAccount(uid, getSavedPassword(), active2FaSecret, cookies)
-            markSheetRowStatus(colANumber, "done", uid, active2FaSecret)
-            txtAutoStatus.text = "Saved UID $uid + 2FA Key -> Next row"
+        val colBOtp = cleanOtpCode(row.optString("otp"))
+        if (activeBoundNumber != colANumber) {
+            activeBoundNumber = colANumber
+            otpTypedForRow = false
+            signupOtpVerified = false
             twoFaDoneForSession = false
             twoFaSubmittedAtMs = 0L
+            pageDoneForSession = false
+            lastPageNavMs = 0L
+            phoneSubmittedAtMs = 0L
+            activePageName = pickRandomPageName()
+            clearActive2FaSecret()
+        }
+
+        val uid = extractUid()
+
+        // Account verified & 2FA done (or 2FA OFF) -> run optional [x] Page creation, then save & advance!
+        if (!uid.isNullOrEmpty() && twoFaDoneForSession && signupOtpVerified) {
+            if (enablePage && !pageDoneForSession) {
+                val curUrl = webView.url.orEmpty()
+                val nowMs = System.currentTimeMillis()
+                if (!curUrl.contains("pages/crea") && !curUrl.contains("page_creation") && nowMs - lastPageNavMs > 4500L) {
+                    lastPageNavMs = nowMs
+                    activePageName = pickRandomPageName()
+                    webView.loadUrl("https://m.facebook.com/pages/create/")
+                    txtAutoStatus.text = "Opening Page Creator ($activePageName)..."
+                    return
+                }
+                stepCreatePage(inAutoCollect = true)
+                return
+            }
+
+            val cookies = getAllCookies()
+            val savedKey = if (enable2Fa) active2FaSecret else ""
+            saveAccount(uid, getSavedPassword(), savedKey, cookies)
+            markSheetRowStatus(colANumber, "done", uid, savedKey)
+            txtAutoStatus.text = if (enable2Fa) "Saved UID $uid + 2FA -> Next row" else "Saved UID $uid (No 2FA) -> Next row"
+            activeBoundNumber = ""
+            twoFaDoneForSession = false
+            twoFaSubmittedAtMs = 0L
+            pageDoneForSession = false
+            lastPageNavMs = 0L
+            phoneSubmittedAtMs = 0L
+            signupOtpVerified = false
+            otpTypedForRow = false
             active2FaSecret = ""
             getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().remove("active_2fa_secret").apply()
             update2FaButtonDisplay()
@@ -490,13 +1379,14 @@ class MainActivity : AppCompatActivity() {
         val escPass = getSavedPassword().replace("'", "\\'")
         val escAge = activeAge.replace("'", "\\'")
         val escPhone = colANumber.replace("'", "\\'")
-        val escOtp = colBOtp.replace("'", "\\'")
+        val escOtp = cleanOtpCode(colBOtp).replace("'", "\\'")
         val totpCodeNow = if (active2FaSecret.isNotEmpty()) computeTotp(active2FaSecret) else ""
         val escTotp = totpCodeNow.replace("'", "\\'")
         val cooldownMs = if (manualTrigger) 0 else 1200
 
         val js = """
             (function() {
+              if (window.__vbTypingBusy) return 'TYPING_BUSY';
               function norm(s) {
                 return (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
               }
@@ -603,6 +1493,22 @@ class MainActivity : AppCompatActivity() {
                 }
                 window.__vbThrottle = { sig: stepId, ts: now };
                 return true;
+              }
+
+              // 0) Checkpoint / Human Verification / Suspended / Account Lock Guard (NEVER save locked IDs!)
+              var hrefLow = (window.location.href || '').toLowerCase();
+              if (hrefLow.indexOf('/checkpoint/') >= 0 ||
+                  hrefLow.indexOf('/suspended/') >= 0 ||
+                  hrefLow.indexOf('/disabled/') >= 0 ||
+                  bodyText.indexOf('we suspended your account') >= 0 ||
+                  bodyText.indexOf('your account has been disabled') >= 0 ||
+                  bodyText.indexOf('your account has been locked') >= 0 ||
+                  bodyText.indexOf('confirm your identity') >= 0 ||
+                  bodyText.indexOf('upload a photo of yourself') >= 0 ||
+                  bodyText.indexOf('take a video selfie') >= 0 ||
+                  bodyText.indexOf('human verification') >= 0 ||
+                  (bodyText.indexOf('appeal') >= 0 && bodyText.indexOf('180 days') >= 0)) {
+                return 'LOCKED_CHECKPOINT';
               }
 
               // 1) Modal: "You're setting your date of birth to..." -> click OK
@@ -720,21 +1626,44 @@ class MainActivity : AppCompatActivity() {
               }
 
               // 9) SMS Confirmation OTP screen ("Enter the confirmation code")
-              // Strictly separated from 2FA app code!
+              // Detect Wrong OTP first; otherwise type matched OTP and WAIT for user to manually tap Next!
               if ((bodyText.indexOf('confirmation code') >= 0 ||
                    bodyText.indexOf('confirm your account') >= 0 ||
                    bodyText.indexOf('5-digit code') >= 0) &&
                   bodyText.indexOf('authentication app') < 0 &&
                   bodyText.indexOf('6-digit code') < 0) {
+                var alertEl = document.querySelector('[role="alert"]');
+                var otpInvalidMsg = (
+                  bodyText.indexOf('code you entered') >= 0 ||
+                  bodyText.indexOf('incorrect code') >= 0 ||
+                  bodyText.indexOf('wrong code') >= 0 ||
+                  bodyText.indexOf('invalid code') >= 0 ||
+                  bodyText.indexOf('invalid confirmation') >= 0 ||
+                  bodyText.indexOf("doesn't match") >= 0 ||
+                  bodyText.indexOf('does not match') >= 0 ||
+                  bodyText.indexOf("didn't work") >= 0 ||
+                  bodyText.indexOf('enter a valid confirmation') >= 0 ||
+                  bodyText.indexOf('enter a valid code') >= 0 ||
+                  bodyText.indexOf('check your code') >= 0 ||
+                  bodyText.indexOf('code has expired') >= 0 ||
+                  bodyText.indexOf('too many attempts') >= 0 ||
+                  (alertEl && isVisible(alertEl))
+                );
+                if (otpInvalidMsg) {
+                  var changedPhone = clickByLabels(['change phone number', 'change mobile number', 'update contact info', 'use a different number'], 40);
+                  return changedPhone ? 'WRONG_OTP_CHANGED_NUM' : 'WRONG_OTP_RESET';
+                }
                 var otpBox = inputs.find(function(el) {
                   var m = norm((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || ''));
                   return m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
                 });
                 if (otpBox) {
+                  if (otpBox.getAttribute('aria-invalid') === 'true') {
+                    return 'WRONG_OTP';
+                  }
                   if ('$escOtp'.length >= 4 && digitsOnly(otpBox.value) === digitsOnly('$escOtp')) {
-                    if (!canRunStep('otp_next_' + '$escOtp', 1500)) return 'WAIT_OTP_NEXT';
-                    clickByLabels(['next', 'continue', 'confirm'], 80);
-                    return 'OTP_SUBMITTED';
+                    // Do NOT auto-click Next — pause cleanly so user manually confirms!
+                    return 'OTP_FILLED_WAIT_USER';
                   }
                   return 'NEED_TYPE_OTP';
                 }
@@ -798,7 +1727,7 @@ class MainActivity : AppCompatActivity() {
                 }
               }
 
-              // 14) "Enter your phone number" / "What's your mobile number?" -> Type Col A Number then Next
+              // 14) "Enter your phone number" / "What's your mobile number?" -> Detect Wrong Number OR Type Col A Number then Next
               if ((bodyText.indexOf('mobile number') >= 0 || bodyText.indexOf('phone number') >= 0) &&
                   bodyText.indexOf('confirmation code') < 0 &&
                   bodyText.indexOf('confirm your mobile') < 0) {
@@ -807,8 +1736,31 @@ class MainActivity : AppCompatActivity() {
                   return el.type === 'tel' || el.type === 'text' || m.indexOf('mobile') >= 0 || m.indexOf('phone') >= 0;
                 });
                 if (phoneEl) {
+                  var phoneAlert = document.querySelector('[role="alert"]');
+                  var phoneErrShown = (
+                    bodyText.indexOf('enter a valid') >= 0 ||
+                    bodyText.indexOf('valid mobile number') >= 0 ||
+                    bodyText.indexOf('valid phone number') >= 0 ||
+                    bodyText.indexOf('not a valid') >= 0 ||
+                    bodyText.indexOf("isn't valid") >= 0 ||
+                    bodyText.indexOf('is invalid') >= 0 ||
+                    bodyText.indexOf('already associated') >= 0 ||
+                    bodyText.indexOf('already an account') >= 0 ||
+                    bodyText.indexOf('try another') >= 0 ||
+                    bodyText.indexOf('try a different') >= 0 ||
+                    bodyText.indexOf('unable to confirm') >= 0 ||
+                    bodyText.indexOf('cannot be used') >= 0 ||
+                    bodyText.indexOf('wrong number') >= 0 ||
+                    bodyText.indexOf('check your number') >= 0 ||
+                    phoneEl.getAttribute('aria-invalid') === 'true' ||
+                    (phoneAlert && isVisible(phoneAlert))
+                  );
+                  if (phoneErrShown && '$escPhone'.length >= 5 && digitsOnly(phoneEl.value) === digitsOnly('$escPhone')) {
+                    setVal(phoneEl, '');
+                    return 'WRONG_NUMBER';
+                  }
                   if ('$escPhone'.length >= 5 && digitsOnly(phoneEl.value) === digitsOnly('$escPhone')) {
-                    if (!canRunStep('phone_next_' + '$escPhone', 1300)) return 'WAIT_PHONE_NEXT';
+                    if (!canRunStep('phone_next_' + '$escPhone', 1500)) return 'WAIT_PHONE_NEXT';
                     clickByLabels(['next', 'continue'], 100);
                     return 'PHONE_SUBMITTED';
                   }
@@ -889,9 +1841,84 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js) { rawResult ->
             val clean = rawResult?.trim('"') ?: "IDLE_PAGE"
             when {
+                clean == "TYPING_BUSY" -> {
+                    // Wait for human-like typing to finish before next step
+                }
+                clean == "LOCKED_CHECKPOINT" -> {
+                    markSheetRowStatus(colANumber, "locked", null, null)
+                    txtAutoStatus.text = "LOCKED / Human Check ($colANumber) — Skipped saving!"
+                    Toast.makeText(this, "ID Locked/Human Check ($colANumber) — skipped!", Toast.LENGTH_SHORT).show()
+                    activeBoundNumber = ""
+                    otpTypedForRow = false
+                    signupOtpVerified = false
+                    twoFaDoneForSession = false
+                    twoFaSubmittedAtMs = 0L
+                    pageDoneForSession = false
+                    phoneSubmittedAtMs = 0L
+                    clearActive2FaSecret()
+                    resetBrowserForNextAccount()
+                    activeFirstName = firstNames.random()
+                    activeSurname = surnames.random()
+                    activeAge = (23..33).random().toString()
+                }
+                clean == "WRONG_NUMBER" -> {
+                    markSheetRowStatus(colANumber, "wrong_number", null, null)
+                    activeBoundNumber = ""
+                    phoneSubmittedAtMs = 0L
+                    otpTypedForRow = false
+                    val nextRow = getNextPendingSheetRow()
+                    val nextNum = nextRow?.optString("number")?.trim() ?: ""
+                    txtAutoStatus.text = if (nextNum.isNotEmpty()) {
+                        "Wrong Number ($colANumber) → Switching to $nextNum"
+                    } else {
+                        "Wrong Number ($colANumber) · Queue empty"
+                    }
+                    Toast.makeText(
+                        this,
+                        if (nextNum.isNotEmpty()) "Wrong Number → Trying $nextNum" else "Wrong Number · No more rows",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                clean == "WRONG_OTP" || clean == "WRONG_OTP_CHANGED_NUM" || clean == "WRONG_OTP_RESET" -> {
+                    markSheetRowStatus(colANumber, "wrong_otp", null, null)
+                    activeBoundNumber = ""
+                    otpTypedForRow = false
+                    signupOtpVerified = false
+                    twoFaDoneForSession = false
+                    twoFaSubmittedAtMs = 0L
+                    pageDoneForSession = false
+                    phoneSubmittedAtMs = 0L
+                    clearActive2FaSecret()
+                    val nextRow = getNextPendingSheetRow()
+                    val nextNum = nextRow?.optString("number")?.trim() ?: ""
+                    txtAutoStatus.text = if (nextNum.isNotEmpty()) {
+                        "Wrong OTP ($colANumber) → Number box ($nextNum)"
+                    } else {
+                        "Wrong OTP ($colANumber) · Add new number"
+                    }
+                    Toast.makeText(this, "Wrong OTP ($colANumber) → Back to Number box", Toast.LENGTH_SHORT).show()
+                    if (clean != "WRONG_OTP_CHANGED_NUM") {
+                        resetBrowserForNextAccount()
+                    }
+                }
+                clean == "PHONE_SUBMITTED" -> {
+                    if (phoneSubmittedAtMs == 0L) {
+                        phoneSubmittedAtMs = System.currentTimeMillis()
+                    } else if (System.currentTimeMillis() - phoneSubmittedAtMs > 5500L) {
+                        // Stuck on phone page 5.5s after Next -> treat as rejected/wrong number & switch!
+                        markSheetRowStatus(colANumber, "wrong_number", null, null)
+                        activeBoundNumber = ""
+                        phoneSubmittedAtMs = 0L
+                        txtAutoStatus.text = "Number rejected ($colANumber) → Switching next..."
+                    } else {
+                        txtAutoStatus.text = "Submitted Number: $colANumber..."
+                    }
+                }
                 clean == "NEED_TYPE_PHONE" -> {
+                    phoneSubmittedAtMs = 0L
                     if (colANumber.isNotEmpty()) {
                         typeStringIntoWebView("phone", colANumber) {
+                            phoneSubmittedAtMs = System.currentTimeMillis()
                             txtAutoStatus.text = "Typed Col A Number: $colANumber"
                         }
                     } else {
@@ -899,14 +1926,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 clean == "NEED_TYPE_OTP" -> {
-                    if (colBOtp.length >= 4) {
-                        typeStringIntoWebView("otp", colBOtp) {
-                            txtAutoStatus.text = "Typed Col B OTP: $colBOtp"
+                    val cleanOtp = cleanOtpCode(colBOtp)
+                    if (cleanOtp.length >= 4) {
+                        typeStringIntoWebView("otp", cleanOtp) {
+                            otpTypedForRow = true
+                            txtAutoStatus.text = "OTP $cleanOtp ($colANumber) typed! Tap Next manually -> Auto resumes"
                         }
                     } else {
                         markSheetRowStatus(colANumber, "waiting_otp", null, null)
                         txtAutoStatus.text = "Waiting for Col B OTP ($colANumber)..."
                     }
+                }
+                clean == "OTP_FILLED_WAIT_USER" -> {
+                    otpTypedForRow = true
+                    txtAutoStatus.text = "OTP $colBOtp ($colANumber) ready! Confirm Next manually — Auto waiting..."
                 }
                 clean.startsWith("2FA_KEY:") -> {
                     val key = clean.removePrefix("2FA_KEY:")
@@ -935,7 +1968,6 @@ class MainActivity : AppCompatActivity() {
                     } else if (manualTrigger) {
                         showManual2FaGeneratorDialog()
                     } else {
-                        // In Auto Mode, go back 1 screen to "Instructions for setup" to capture the key automatically
                         txtAutoStatus.text = "Fetching 2FA key from previous step..."
                         webView.evaluateJavascript(
                             "(function(){var bs=Array.from(document.querySelectorAll('button,[role=button],a'));for(var i=0;i<bs.length;i++){var b=bs[i];var l=(b.getAttribute('aria-label')||b.innerText||'').trim().toLowerCase();var r=b.getBoundingClientRect();if(l==='back'||l.indexOf('back')>=0||(r.top>0&&r.top<400&&r.left<160&&r.width>10&&r.width<=70&&r.height<=70)){b.click();return 'BACK';}}return 'NO_BACK';})();",
@@ -944,10 +1976,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 clean.startsWith("2FA_SUBMIT_CODE:") -> {
+                    signupOtpVerified = true
                     twoFaSubmittedAtMs = System.currentTimeMillis()
                     txtAutoStatus.text = "Verifying 2FA Code..."
                 }
                 clean == "2FA_COMPLETE" -> {
+                    signupOtpVerified = true
                     twoFaDoneForSession = true
                     txtAutoStatus.text = "2FA Enabled! Saving account..."
                 }
@@ -955,21 +1989,37 @@ class MainActivity : AppCompatActivity() {
                     (!uid.isNullOrEmpty() && !twoFaDoneForSession && (clean == "IDLE_PAGE" || clean.startsWith("LOGIN_INFO"))) -> {
                     val curUrl = webView.url.orEmpty()
                     val now = System.currentTimeMillis()
-                    if (twoFaSubmittedAtMs > 0L && now - twoFaSubmittedAtMs > 3500L && !curUrl.contains("enter_code")) {
-                        twoFaDoneForSession = true
-                        txtAutoStatus.text = "2FA Verified! Saving account..."
-                    } else if (!curUrl.contains("accountscenter.facebook.com") && now - last2FaNavMs > 4500L) {
-                        last2FaNavMs = now
-                        webView.loadUrl("https://accountscenter.facebook.com/password_and_security/two_factor")
-                        txtAutoStatus.text = "Starting 2FA Auto for UID $uid..."
+                    if (clean == "SKIPPED_NOTIF" || (otpTypedForRow && !curUrl.contains("confirm") && !curUrl.contains("checkpoint"))) {
+                        signupOtpVerified = true
+                    }
+
+                    if (!enable2Fa) {
+                        if (clean == "SKIPPED_NOTIF" ||
+                            (signupOtpVerified && !curUrl.contains("/reg") && !curUrl.contains("confirm") && !curUrl.contains("accountscenter") && !curUrl.contains("checkpoint"))
+                        ) {
+                            twoFaDoneForSession = true
+                            txtAutoStatus.text = "Signup Confirmed (2FA OFF)! Saving..."
+                        }
+                    } else if (signupOtpVerified) {
+                        if (twoFaSubmittedAtMs > 0L && now - twoFaSubmittedAtMs > 3500L && !curUrl.contains("enter_code")) {
+                            twoFaDoneForSession = true
+                            txtAutoStatus.text = "2FA Verified! Saving account..."
+                        } else if (!curUrl.contains("accountscenter.facebook.com") && now - last2FaNavMs > 4500L &&
+                            (clean == "SKIPPED_NOTIF" || !curUrl.contains("/reg"))
+                        ) {
+                            last2FaNavMs = now
+                            webView.loadUrl("https://accountscenter.facebook.com/password_and_security/two_factor")
+                            txtAutoStatus.text = "OTP Confirmed! Starting 2FA Auto for UID $uid..."
+                        }
                     }
                 }
                 else -> {
                     val now = System.currentTimeMillis()
-                    if (twoFaSubmittedAtMs > 0L && active2FaSecret.isNotEmpty() &&
+                    if (enable2Fa && twoFaSubmittedAtMs > 0L && active2FaSecret.isNotEmpty() &&
                         now - twoFaSubmittedAtMs > 4000L &&
                         clean != "WAIT_2FA_VERIFY" && clean != "NEED_2FA_KEY_GO_BACK"
                     ) {
+                        signupOtpVerified = true
                         twoFaDoneForSession = true
                         txtAutoStatus.text = "2FA Verified! Saving account..."
                     } else {
@@ -980,17 +2030,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Character-by-character typing specifically for Number Sheet Phone (Col A) & OTP (Col B)
+    // Human-like character-by-character typing for Number Sheet Phone (Col A) & OTP (Col B)
     private fun typeStringIntoWebView(mode: String, value: String, onComplete: () -> Unit) {
         if (isTypingBusy || value.isEmpty()) return
         isTypingBusy = true
         val escVal = value.replace("'", "\\'")
         val js = """
             (function() {
+              if (window.__vbTypingBusy) return 'ALREADY_TYPING';
               function isVisible(el) {
                 if (!el) return false;
                 var r = el.getBoundingClientRect();
                 return r.width > 6 && r.height > 6 && el.getAttribute('aria-hidden') !== 'true';
+              }
+              function digitsOnly(s) {
+                return (s || '').replace(/[^0-9]/g, '');
               }
               function fireClick(node) {
                 if (!node) return;
@@ -1009,7 +2063,7 @@ class MainActivity : AppCompatActivity() {
                 node.click();
               }
               var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
-                return el.type !== 'hidden' && isVisible(el);
+                return el.type !== 'hidden' && !el.disabled && !el.readOnly && isVisible(el);
               });
               var target = null;
               if ('$mode' === 'phone') {
@@ -1020,51 +2074,103 @@ class MainActivity : AppCompatActivity() {
               } else {
                 target = inputs.find(function(el) {
                   var m = ((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                  return m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
+                  return m.indexOf('confirm') >= 0 || m.indexOf('code') >= 0 || m.indexOf('otp') >= 0 || m.indexOf('pin') >= 0 || el.type === 'text' || el.type === 'tel' || el.type === 'number';
                 }) || inputs[0];
               }
               if (!target) return 'NO_INPUT';
+
+              window.__vbTypingBusy = true;
+              fireClick(target);
               target.focus();
+              try {
+                target.select && target.select();
+                document.execCommand && document.execCommand('selectAll', false, null);
+                document.execCommand && document.execCommand('delete', false, null);
+              } catch(e) {}
               if (target._valueTracker) { target._valueTracker.setValue(''); }
               var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
               setter.call(target, '');
-              target.dispatchEvent(new Event('input', { bubbles: true }));
+              try {
+                target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
+              } catch(e) {
+                target.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+
               var text = '$escVal';
               var idx = 0;
-              var t = setInterval(function() {
-                if (idx >= text.length) {
-                  clearInterval(t);
+
+              function submitTargetButton() {
+                setTimeout(function() {
+                  // Final safety check: make sure target value matches exactly
+                  if (digitsOnly(target.value) !== digitsOnly(text) && text.length > 0) {
+                    if (target._valueTracker) { target._valueTracker.setValue(''); }
+                    setter.call(target, text);
+                    target.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
                   target.dispatchEvent(new Event('change', { bubbles: true }));
                   setTimeout(function() {
-                    var btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], [data-bloks-name]'));
-                    for (var i = 0; i < btns.length; i++) {
-                      var b = btns[i];
-                      if (!isVisible(b)) continue;
-                      var lbl = (b.innerText || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                      if (lbl === 'next' || lbl === 'continue' || lbl === 'confirm') {
-                        fireClick(b);
-                        break;
+                    // For Phone: auto-click Next. For OTP: STOP & wait for user to tap Next manually!
+                    if ('$mode' === 'phone') {
+                      var btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], [data-bloks-name]'));
+                      for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        if (!isVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                        var lbl = (b.innerText || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (lbl === 'next' || lbl === 'continue' || lbl === 'confirm') {
+                          fireClick(b);
+                          break;
+                        }
                       }
                     }
-                  }, 180);
+                    setTimeout(function() { window.__vbTypingBusy = false; }, 300);
+                  }, 320);
+                }, 140);
+              }
+
+              function typeNextChar() {
+                if (idx >= text.length) {
+                  submitTargetButton();
                   return;
                 }
                 var ch = text.charAt(idx);
-                if (target._valueTracker) { target._valueTracker.setValue(text.slice(0, idx)); }
+                var prevSlice = text.slice(0, idx);
+                var nextSlice = text.slice(0, idx + 1);
+                target.focus();
+                if (target._valueTracker) { target._valueTracker.setValue(prevSlice); }
                 target.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }));
-                setter.call(target, text.slice(0, idx + 1));
-                target.dispatchEvent(new Event('input', { bubbles: true }));
+                try {
+                  target.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: ch }));
+                } catch(e) {}
+                setter.call(target, nextSlice);
+                try {
+                  target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+                } catch(e) {
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                }
                 target.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
                 idx++;
-              }, 36);
+                // Human-like speed: 135ms-235ms per digit for OTP, 65ms-115ms for phone
+                var stepDelay = ('$mode' === 'otp')
+                  ? (135 + Math.floor(Math.random() * 100))
+                  : (65 + Math.floor(Math.random() * 50));
+                setTimeout(typeNextChar, stepDelay);
+              }
+
+              setTimeout(typeNextChar, 260);
               return 'TYPING';
             })();
         """.trimIndent()
+        val totalWaitMs = if (mode == "otp") {
+            (value.length * 245L) + 1250L
+        } else {
+            (value.length * 125L) + 1050L
+        }
         webView.evaluateJavascript(js) { _ ->
             handler.postDelayed({
+                webView.evaluateJavascript("window.__vbTypingBusy = false;", null)
                 isTypingBusy = false
                 onComplete()
-            }, (value.length * 40L) + 340L)
+            }, totalWaitMs)
         }
     }
 
@@ -1121,7 +2227,8 @@ class MainActivity : AppCompatActivity() {
         val arr = loadSheetArray()
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
-            if (item.optString("status", "pending") != "done") return item
+            val st = item.optString("status", "pending")
+            if (st != "done" && st != "locked" && st != "wrong_number" && st != "wrong_otp") return item
         }
         return null
     }
@@ -1227,7 +2334,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTelegramDialog() {
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        val cur = prefs.getString("telegram_id", "@JulianStone07") ?: "@JulianStone07"
+        val cur = prefs.getString("telegram_id", "@torikul0007") ?: "@torikul0007"
         val input = EditText(this).apply { setText(cur) }
         AlertDialog.Builder(this)
             .setTitle("Owner Telegram ID")
@@ -1411,7 +2518,7 @@ class MainActivity : AppCompatActivity() {
         val arr = JSONArray(prefs.getString("saved_accounts", "[]") ?: "[]")
         val items = mutableListOf<JSONObject>()
         for (i in arr.length() - 1 downTo 0) items.add(arr.getJSONObject(i))
-        txtLogHeader.text = "Collected Accounts (${items.size})"
+        txtLogHeader.text = "Success Sheet (${items.size} IDs)"
         recyclerLog.adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
             override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
                 val v = LayoutInflater.from(parent.context).inflate(R.layout.item_account, parent, false)
@@ -1424,14 +2531,17 @@ class MainActivity : AppCompatActivity() {
                 val pass = item.optString("password")
                 val twoFa = item.optString("twoFaSecret", "")
                 val cookies = item.optString("cookies")
-                holder.itemView.findViewById<TextView>(R.id.txtUid).text = "UID: $uid"
-                holder.itemView.findViewById<TextView>(R.id.txtPass).text = "Pass: $pass"
+                holder.itemView.findViewById<TextView>(R.id.txtUid).text = "A (UID): $uid"
+                holder.itemView.findViewById<TextView>(R.id.txtPass).text = "B (Pass): $pass"
                 holder.itemView.findViewById<TextView>(R.id.txtTwoFaKey).text =
-                    if (twoFa.isNotEmpty()) "2FA Key: $twoFa" else "2FA Key: Pending"
+                    "C (Cookies): ${cookies.take(28)}... | D (2FA): ${if (twoFa.isNotEmpty()) twoFa else "None"}"
 
-                holder.itemView.findViewById<Button>(R.id.btnCopyUid).setOnClickListener {
-                    copyText("Account", "$uid|$pass|$twoFa|$cookies")
-                    Toast.makeText(this@MainActivity, "Copied full line", Toast.LENGTH_SHORT).show()
+                holder.itemView.findViewById<Button>(R.id.btnCopyUid).apply {
+                    text = "Copy A-D"
+                    setOnClickListener {
+                        copyText("Sheet Row", "$uid\t$pass\t$cookies\t$twoFa")
+                        Toast.makeText(this@MainActivity, "Copied Sheet Row (A-D)", Toast.LENGTH_SHORT).show()
+                    }
                 }
                 holder.itemView.findViewById<Button>(R.id.btnCopy2fa).setOnClickListener {
                     if (twoFa.isNotEmpty()) {
